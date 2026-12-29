@@ -79,8 +79,8 @@ struct ContextOmissionTests {
     }
 
     @Test("The detected context never carries a value ingest would reject")
-    func detectedContextIsValid() {
-        let context = ContextDetection.detect()
+    func detectedContextIsValid() async {
+        let context = await ContextDetection.detect()
         if let value = context.appVersion { #expect(ContextDetection.isValidAppVersion(value)) }
         if let value = context.buildNumber { #expect(ContextDetection.isValidAppVersion(value)) }
         if let value = context.osVersion { #expect(ContextDetection.isValidOsVersion(value)) }

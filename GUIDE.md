@@ -52,6 +52,12 @@ Trackless.view("settings_notifications")
 
 In the `@main struct App { init() { ... } }` for SwiftUI, `application(_:didFinishLaunchingWithOptions:)` for UIKit, or `applicationDidFinishLaunching(_:)` for an AppKit `NSApplicationDelegate`. Never in view initializers, never on demand. The one legitimate repeat call is changing the API key at runtime — see §7.
 
+### Instrument to the starter set — write the event plan first
+
+**Read [STARTER-SET.md](STARTER-SET.md) and write the event plan (`TRACKLESS.md`) before writing code.** This guide says how to call the SDK; the starter set says what a typical app sends — views, core features, session properties, a first-run funnel, errors, timings and optional device settings — and what each count measures. Write the event plan into the app's repository first (every name, its values, where it is sent, the question it answers), ask the developer the questions STARTER-SET.md lists in one message (the API key, the opt-ins, which device settings, the thresholds), then instrument to the plan and keep it up to date.
+
+Session properties go in the `onSessionStart` closure, not after `configure()` — see [Session properties: `onSessionStart`](#session-properties-onsessionstart).
+
 ## 1. Install
 
 ### Swift Package Manager (Xcode)
@@ -62,13 +68,13 @@ In the `@main struct App { init() { ... } }` for SwiftUI, `application(_:didFini
 https://github.com/trackless-telemetry/sdk-swift
 ```
 
-Select version `0.7.0` or later. Add `TracklessTelemetry` to your app target.
+Select version `0.8.0` or later. Add `TracklessTelemetry` to your app target.
 
 ### Swift Package Manager (Package.swift)
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/trackless-telemetry/sdk-swift", from: "0.7.0")
+    .package(url: "https://github.com/trackless-telemetry/sdk-swift", from: "0.8.0")
 ]
 ```
 
@@ -92,9 +98,42 @@ One package, both platforms. A **native AppKit** app reports `platform: "macos"`
 Call `Trackless.configure()` once at app launch — before any events are recorded.
 
 **The API key is a human step.** It comes from the developer's Trackless dashboard
-(`dashboard.tracklesstelemetry.com`) and is shown once, at app creation. `tl_your_api_key_here` is
-a placeholder — ask the developer for the real key. Never fabricate a key or commit a placeholder
-as if it were real.
+(`dashboard.tracklesstelemetry.com`) and is shown once, at app creation. Ask the developer for it;
+never fabricate one.
+
+### The API key: xcconfig → Info.plist → `configure()`
+
+The key never appears in source. It lives in an xcconfig file kept out of git, reaches the app
+through Info.plist, and is read at launch:
+
+1. Create `Config/Secrets.xcconfig` and add it to `.gitignore`, then paste the developer's key
+   after the `=`:
+
+   ```
+   // Secrets.xcconfig — not in git. The Trackless key from the dashboard goes after the =.
+   TRACKLESS_API_KEY =
+   ```
+
+   **No key yet?** Leave the value empty. Never write a value shaped like a real key — not `tl_`
+   and 32 zeros, not `tl_your_key` — because it reads as real and fails every send with HTTP 401.
+2. In the project editor, under **Info → Configurations**, set `Secrets` as the app target's
+   configuration file for Debug and Release (or `#include` it from the xcconfig the target already
+   uses).
+3. Add `TRACKLESS_API_KEY` to the target's Info.plist as a String with the value
+   `$(TRACKLESS_API_KEY)`. A target that generates its Info.plist (`GENERATE_INFOPLIST_FILE`)
+   still takes a custom key only from an Info.plist file: add one holding just this key and point
+   `INFOPLIST_FILE` at it; Xcode merges the two.
+4. Read it and configure, with recording off while the key is empty:
+
+   ```swift
+   let apiKey = Bundle.main.object(forInfoDictionaryKey: "TRACKLESS_API_KEY") as? String ?? ""
+   Trackless.configure(apiKey: apiKey, enabled: !apiKey.isEmpty)
+   ```
+
+With an empty key the app builds and runs and sends nothing; each event logs a
+`dropped … event — not recording` warning. Sends can be verified only with the real key (§11): an agent
+that has none says so in its report. One key serves Debug and Release; the environment is
+detected from the build, not from the key. The examples below assume this `apiKey`.
 
 ### SwiftUI App
 
@@ -105,7 +144,8 @@ import TracklessTelemetry
 @main
 struct MyApp: App {
     init() {
-        Trackless.configure(apiKey: "tl_your_api_key_here")
+        let apiKey = Bundle.main.object(forInfoDictionaryKey: "TRACKLESS_API_KEY") as? String ?? ""
+        Trackless.configure(apiKey: apiKey, enabled: !apiKey.isEmpty)
     }
 
     var body: some Scene {
@@ -128,7 +168,8 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
         _ application: UIApplication,
         didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?
     ) -> Bool {
-        Trackless.configure(apiKey: "tl_your_api_key_here")
+        let apiKey = Bundle.main.object(forInfoDictionaryKey: "TRACKLESS_API_KEY") as? String ?? ""
+        Trackless.configure(apiKey: apiKey, enabled: !apiKey.isEmpty)
         return true
     }
 }
@@ -145,7 +186,8 @@ import TracklessTelemetry
 @main
 class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
-        Trackless.configure(apiKey: "tl_your_api_key_here")
+        let apiKey = Bundle.main.object(forInfoDictionaryKey: "TRACKLESS_API_KEY") as? String ?? ""
+        Trackless.configure(apiKey: apiKey, enabled: !apiKey.isEmpty)
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -166,11 +208,14 @@ For a SwiftUI Mac app with no `AppDelegate`, `@NSApplicationDelegateAdaptor` giv
 
 ```swift
 Trackless.configure(
-    apiKey: "tl_your_api_key_here",       // Required — API key with tl_ prefix
+    apiKey: apiKey,                        // Required — the tl_ key, read from Info.plist (above)
     endpoint: "https://custom.api.com",   // Optional — defaults to https://api.tracklesstelemetry.com
     environment: .sandbox,                 // Optional — auto-detected from build config
-    enabled: true,                         // Optional — set false to disable all recording
+    enabled: !apiKey.isEmpty,              // Optional — false disables all recording
     onError: { error in print(error) },    // Optional — error callback for debugging
+    onSessionStart: {                      // Optional — called at the start of every session
+        Trackless.info("tier", detail: Store.shared.isPaid ? "paid" : "free")
+    },
     flushIntervalSeconds: 60,              // Optional — how often buffered events are sent
     debugLogging: true,                    // Optional — enable debug logging for happy-path events
     suppressWarnings: false,               // Optional — suppress warning and error logging
@@ -189,6 +234,7 @@ Trackless.configure(
 | `environment`           | `TracklessEnvironment?`               | auto-detected                          | `.sandbox` or `.production`                   |
 | `enabled`               | `Bool`                                | `true`                                 | Set `false` to disable all recording          |
 | `onError`               | `(@Sendable (Error) -> Void)?`        | `nil`                                  | Error callback for debugging                  |
+| `onSessionStart`        | `(@MainActor @Sendable () -> Void)?`  | `nil`                                  | Called on the main actor at the start of every session, after it has started; send session properties here — see [Session properties: `onSessionStart`](#session-properties-onsessionstart). A closure, not a setting: a repeat `configure()` with otherwise identical settings replaces it without calling it |
 | `flushIntervalSeconds`  | `TimeInterval`                        | `60`                                   | How often buffered events are sent (seconds)  |
 | `debugLogging`          | `Bool`                                | `false`                                | Enable debug logging for happy-path events    |
 | `suppressWarnings`      | `Bool`                                | `false`                                | Suppress warning and error logging            |
@@ -219,16 +265,59 @@ Trackless.view("profile.edit")
 Trackless.view("settings", detail: "notifications")  // with detail
 ```
 
-**When to use:** View appearances, tab switches, navigation destinations.
+**When to use:** each top-level screen, tab, route or destination sheet. `detail` only for a bounded sub-place, such as a settings section or a tab within a screen — never an item's ID or title.
 
-**SwiftUI — View modifier pattern:**
+**What counts as one view.** A view counts each time the screen is shown by navigation, **including a return to it with Back** — that is intended: the person is on that screen again. It does not count again for a rotation, a re-render of `body`, or a sheet or alert closing over it. A session that starts on a return from the background counts the screen on top once, in the new session. Views are the one event sent from the appear path (`onAppear`, `viewDidAppear`), with these guards; every other event — features, funnel steps — is sent from the code that does the thing, never from an appear or render path that can fire repeatedly.
+
+**SwiftUI — View modifier pattern.** Add this file once. `onAppear` counts navigation and Back; `onSessionStart` counts the screen on top when a later session starts, which `onAppear` does not (SwiftUI does not call it when the app returns from the background):
 
 ```swift
+// TrackView.swift
+import SwiftUI
+import TracklessTelemetry
+
+/// The tracked screens showing now, most recent last — in memory only, never sent.
+@MainActor
+enum ShownScreens {
+    private static var shown: [(token: Int, name: String, detail: String?)] = []
+    private static var lastToken = 0
+    private static var launchSessionSeen = false
+
+    static func appeared(_ name: String, detail: String?) -> Int {
+        lastToken += 1
+        shown.append((lastToken, name, detail))
+        Trackless.view(name, detail: detail)
+        return lastToken
+    }
+
+    static func disappeared(_ token: Int) {
+        shown.removeAll { $0.token == token }
+    }
+
+    /// Call first in `onSessionStart`. The launch's session gets its screen from
+    /// `onAppear`; every later session counts the screen on top once.
+    static func sessionStarted() {
+        guard launchSessionSeen else { launchSessionSeen = true; return }
+        if let top = shown.last { Trackless.view(top.name, detail: top.detail) }
+    }
+}
+
+private struct TrackView: ViewModifier {
+    let name: String
+    let detail: String?
+    @State private var token: Int?
+
+    func body(content: Content) -> some View {
+        content
+            .onAppear { token = ShownScreens.appeared(name, detail: detail) }
+            .onDisappear { if let token { ShownScreens.disappeared(token) } }
+    }
+}
+
 extension View {
-    func trackView(_ name: String) -> some View {
-        self.onAppear {
-            Trackless.view(name)
-        }
+    /// Counts a view each time this screen is shown: navigation to it, and a return with Back.
+    func trackView(_ name: String, detail: String? = nil) -> some View {
+        modifier(TrackView(name: name, detail: detail))
     }
 }
 
@@ -239,7 +328,26 @@ struct HomeView: View {
             .trackView("home")
     }
 }
+
+struct SettingsView: View {
+    let section: SettingsSection   // a fixed set: .appearance, .units, .notifications
+
+    var body: some View {
+        Form { /* ... */ }
+            .trackView("settings", detail: section.rawValue)
+    }
+}
+
+// In configure(...):
+onSessionStart: {
+    ShownScreens.sessionStarted()
+    // ... session properties
+}
 ```
+
+- **Check each presentation in the debug log** (§11). Closing a sheet or an alert must log nothing for the screen beneath. If a presentation your app uses does log it again (a `.fullScreenCover` can), set a `@State` flag when it opens and skip that one appear.
+- **A screen shown inside a sheet** gets its own `.trackView`; while the sheet is up it is the screen on top.
+- **macOS:** a session that starts after the idle timeout counts the screen on top the same way.
 
 **SwiftUI — NavigationStack:**
 
@@ -266,12 +374,21 @@ struct ContentView: View {
 
 ```swift
 class SettingsViewController: UIViewController {
+    private var shownToken: Int?
+
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
-        Trackless.view("settings")
+        shownToken = ShownScreens.appeared("settings", detail: nil)
+    }
+
+    override func viewDidDisappear(_ animated: Bool) {
+        super.viewDidDisappear(animated)
+        if let shownToken { ShownScreens.disappeared(shownToken) }
     }
 }
 ```
+
+`ShownScreens` is the enum from the SwiftUI recipe above; a UIKit app adds just that part, and calls `ShownScreens.sessionStarted()` first in `onSessionStart` the same way. `viewDidAppear` runs again when a full-screen modal closes over the controller (not a page sheet), so a screen that presents one skips that appear with a flag set when it presents.
 
 ### Feature Usage
 
@@ -313,7 +430,7 @@ Trackless.funnel("checkout", stepIndex: 2, step: "enter_payment")
 Trackless.funnel("checkout", stepIndex: 3, step: "confirm_order")
 Trackless.funnel("checkout", stepIndex: 4, step: "order_complete")
 
-// Onboarding funnel
+// Onboarding funnel — only for an app with first-run screens of its own
 Trackless.funnel("onboarding", stepIndex: 0, step: "welcome")
 Trackless.funnel("onboarding", stepIndex: 1, step: "create_account")
 Trackless.funnel("onboarding", stepIndex: 2, step: "verify_email")
@@ -326,6 +443,41 @@ Trackless.funnel("onboarding", stepIndex: 3, step: "complete")
 - Step index is developer-defined (0-based) and determines the order of steps in funnel charts
 - Every call counts, like `feature()`: calling the same step index twice sends it twice, in the same session or a later one. A user who runs a flow three times counts three times at each step they reach
 - Call `funnel()` when the step happens (the tap, the completed purchase), not when a view renders — SwiftUI's `onAppear` can fire more than once for one visit, and every call counts
+- **Back then Next counts a step again.** A person who goes back a screen and forward again sends that step twice; that is what "every call counts" means
+- **A flow entered by navigation has no "opened" step.** The first screen's view count stands in for it; step 0 is that screen's completion (its Continue), sent from the tap, not from the appear
+- **`onboarding` only when the app has first-run screens of its own.** Send each step from that screen's completion code. It ends at the flow's last screen, or at the first use of a core feature reached from the flow in the same session (an in-memory flag, set when the flow finishes and gone with the process). Never add storage — `UserDefaults`, a file, the Keychain — to know "first run" or "first use" for analytics. An app with no first-run screens sends no `onboarding` funnel
+
+**A sheet the person can abandon.** A flow in a sheet ends three ways: saved, cancelled with a button, or swiped down. Only `.onDisappear` sees the swipe, so send `outcome.cancelled` there, guarded by whether the flow finished; leave swipe-to-dismiss enabled:
+
+```swift
+struct AddPlantSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @State private var saved = false
+
+    var body: some View {
+        NavigationStack {
+            PlantForm(onSave: { plant in
+                saved = true
+                Trackless.feature("add_plant", detail: TracklessDetail.outcome(.succeeded))
+                Trackless.funnel("add_plant", stepIndex: 2, step: "saved")
+                store.add(plant)
+                dismiss()
+            })
+            .toolbar {
+                Button("Cancel") { dismiss() }   // counted by onDisappear, like a swipe
+            }
+        }
+        .trackView("new_plant")   // the view's name differs from the feature's
+        .onDisappear {
+            if !saved {
+                Trackless.feature("add_plant", detail: TracklessDetail.outcome(.cancelled))
+            }
+        }
+    }
+}
+```
+
+`onDisappear` also runs when something else replaces the sheet (a link that opens another screen), which is an abandoned flow too. Put `.onDisappear` on the sheet's root, not on a screen pushed inside it, which disappears every time the person goes back.
 
 ### Performance Metrics
 
@@ -382,6 +534,20 @@ let feed = try await Trackless.measure("feed_load", thresholdSeconds: 2.0) {
 - At most **50** timers are open at once; a start past that is ignored, with one warning per session.
 - **Session end discards every open timer** (background on iOS, the idle timeout on macOS), as do `setEnabled(false)`, a `configure()` with changed settings and `destroy()`. A timer never measures time the app was not running, so a `stopTimer` after the user backgrounded mid-checkout sends nothing.
 - `measure` sends only when the closure **returns normally**: if it throws, nothing is sent and the error is rethrown. It sends nothing if the session ended while the closure ran. It does not count toward the 50-timer cap.
+- **`measure` loses typed throws.** It is declared `rethrows`, so a closure that `throws(SyncError)` comes back as an untyped `any Error`, and a `catch` that relied on the type no longer compiles. Cast in the `catch` (`error as? SyncError`), or time that call with `startTimer` / `stopTimer`.
+
+**Time successful operations only.** A timing that mixes failures with successes measures neither: a timeout reads as a slow success, a fast rejection as a fast one. On failure, call `cancelTimer` (`measure` already sends nothing when the closure throws) and count the failure with `error()`. A function that returns a `Result`, or a success flag, returns normally on failure, so `measure` would record it; time it explicitly:
+
+```swift
+Trackless.startTimer("plant_sync")
+switch await syncService.sync() {
+case .success:
+    Trackless.stopTimer("plant_sync", thresholdSeconds: 2.0)
+case .failure(let error):
+    Trackless.cancelTimer("plant_sync")
+    Trackless.error("plant_sync_failed", code: error.code.rawValue)   // the app's own enum
+}
+```
 - Elapsed time is wall-clock time (`Date()`), the clock the session already reads; the SDK reads no boot-time API. An elapsed time below zero or above a day means the clock changed while the timer ran, and is dropped.
 - Timers live in memory only and are never written to disk.
 
@@ -391,7 +557,7 @@ Two metrics the SDK can measure for you. Both are **off by default**; turn them 
 
 ```swift
 Trackless.configure(
-    apiKey: "tl_your_api_key_here",
+    apiKey: apiKey,
     measureLaunch: true,             // trackless.launch
     launchThresholdSeconds: 2.0,     // optional threshold for it
     detectHangs: true                // trackless.hang
@@ -421,19 +587,23 @@ Record something that went wrong, with an optional code:
 // Basic error
 Trackless.error("payment_failed")
 
-// With error code — an HTTP status, an exception type, a backend error code
-Trackless.error("api_timeout", code: "ETIMEDOUT")
-Trackless.error("validation_failed", code: "INVALID_EMAIL")
+// With error code — an HTTP status, a URLError, an error type, the app's own error case
+Trackless.error("feed_load_failed", code: "timeout")
+Trackless.error("profile_save_failed", code: "invalid_email")
 
 // In a catch block
 do {
     try await submitOrder()
 } catch {
-    Trackless.error("order_submission", code: String(describing: type(of: error)))
+    Trackless.error("order_submit_failed", code: String(describing: type(of: error)))
 }
 ```
 
 **When to use:** Caught exceptions, failed network requests, validation errors — any error you want to trend over time. Every `error()` call counts toward errors per session and toward every alert.
+
+**Naming: `<operation>_failed`.** Name the error after what the person or the app was trying to do, as the user sees it — `plant_sync_failed`, `photo_upload_failed`, `order_submit_failed` — not the internal I/O step that broke (`api_timeout`, `json_decode`, `db_write`). The code says how it failed, from a fixed set: `TracklessDetail.httpStatus()`, `TracklessDetail.urlError()`, an error type's name, the app's own enum case. Never the error message, a URL or a file path.
+
+**An `outcome` feature or an error?** A feature with an `outcome` detail (`outcome.succeeded`, `outcome.failed`, `outcome.cancelled`) gives the share of attempts that succeeded, failed or were cancelled; `error()` gives the failures by code and feeds errors per session and alerts. Use `outcome` for a flow a person can abandon, since only it has `cancelled`. Send both for one operation only when you want both the share and the codes.
 
 **Session reach (automatic):** The first time each name occurs in a session, the SDK marks it so the dashboard can report *session reach* — the share of sessions that reported it at least once — alongside raw counts. This is fully automatic; keep calling `error(...)` normally. Reach dedups on the **name**, so the same error reported with several `code:` values in one session still counts once. The tracking is in-memory only and resets when the session ends — no identifiers, no persistence.
 
@@ -445,7 +615,7 @@ The SDK can count the exceptions your app did not catch, by exception name. **Of
 
 ```swift
 Trackless.configure(
-    apiKey: "tl_your_api_key_here",
+    apiKey: apiKey,
     captureUncaught: true            // trackless.uncaught
 )
 ```
@@ -476,16 +646,64 @@ Trackless.info("offline_fallback")
 
 An `info()` event never counts toward errors per session and never triggers an alert. It is the right home for a tier, a unit preference, a theme, a notification permission state, or a fallback path that fired — anything that would otherwise be filed under a feature the user never used, or an error that was not an error.
 
-**Call it once per session** for a property you want a session split on — right after `configure()`, or the first time the value is known:
-
-```swift
-Trackless.configure(apiKey: "tl_your_api_key_here")
-Trackless.info("tier", detail: store.isPaid ? "paid" : "free")
-```
-
-Each value's count then equals the number of sessions that reported it — 3,100 sessions on `free`, 420 on `paid`. **It counts sessions, not people.** One person across four sessions is four. Report configuration many sessions share, never anything about the person.
+**Send a property you want sessions split on from `onSessionStart`** — see the next section. Each value's count then equals the number of sessions that reported it — 3,100 sessions on `free`, 420 on `paid`. **It counts sessions, not people.** One person across four sessions is four. Report configuration many sessions share, never anything about the person.
 
 **Do not share a name between `error(_:code:)` and `info(_:detail:)`.** They are stored in one place, distinguished only by level, and the session-reach marker dedups on the name alone — so a name used by both methods in one session is marked once and reads as two unrelated rows.
+
+#### Session properties: `onSessionStart`
+
+A **session property** is an `info()` value sent once at the start of every session — the plan, a setting of the app's own, a permission's state, a device setting — so each value's count is a count of sessions. **Do not send it right after `configure()`.** A new session starts each time the app returns to the foreground (on macOS, at the first activation after the idle timeout), while `configure()` runs once per process: a property sent after `configure()` is counted once per launch, not once per session, and a `partOfDay()` sent there holds the part of day of the launch.
+
+Send session properties from the `onSessionStart` closure. The SDK calls it at the start of every session:
+
+```swift
+@main
+struct MyApp: App {
+    init() {
+        let apiKey = Bundle.main.object(forInfoDictionaryKey: "TRACKLESS_API_KEY") as? String ?? ""
+        Trackless.configure(apiKey: apiKey, enabled: !apiKey.isEmpty, onSessionStart: {
+            ShownScreens.sessionStarted()   // the screen on top, after a return (§3, "Views")
+            Trackless.info("tier", detail: Store.shared.isPaid ? "paid" : "free")
+            Trackless.info("units", detail: Settings.shared.units.rawValue)   // "metric" | "imperial"
+            // A device setting, here because the developer chose it (STARTER-SET.md, "Device settings")
+            Trackless.info("session_time", detail: TracklessDetail.partOfDay())
+        })
+    }
+    // ...
+}
+```
+
+- **When.** Once at the start of every session, never twice for one: at `configure()`; on iOS, each time the app returns to the foreground after it entered the background; on macOS, at the first activation after the idle timeout ended the previous session (not at an activation within the idle window, which continues the session); after a `configure()` with changed settings; and after `setEnabled(true)`, which resumes in a new session. A `configure()` with identical settings starts no session: it replaces the closure and does not call it.
+- **On the main actor, after the session has started.** The closure is `@MainActor`, because most device settings are read from UI objects. The SDK records the session's start first, so every event sent inside it counts in the new session — its depth, and the first-use marks behind session reach.
+- **The first call comes after `configure()` returns.** `configure()` never calls the closure inline: the session starts on the SDK's own executor and the closure then runs on the main actor's next turn. Called from a SwiftUI `App.init` or `application(_:didFinishLaunchingWithOptions:)`, the first call therefore comes after that method returns, **possibly before the app's first window exists**. It is still the start of the session `configure()` began, and it still comes in a launch the system starts in the background (a silent push, a background refresh), whose session is counted like any other. So read a value that needs a window from the window when there is one, and fall back to `UITraitCollection.current` when there is not, as STARTER-SET.md's device settings code does. Before any window exists that fallback can be `.unspecified`: then report nothing for that session rather than `light` (or read the value from the first window's scene when it connects). Values that need no window — the part of day, Low Power Mode, the clock setting, your own settings — are unaffected.
+- **Never while disabled.** Not with `enabled: false`, not after `setEnabled(false)`, not after `destroy()`. A session that ends, or a disable, before the main actor's turn comes cancels that call.
+- **A session started from inside it does not call it again.** If the closure itself calls `configure()` with changed settings, or `setEnabled(false)` then `setEnabled(true)`, the new session starts without a call; the closure it installed runs at the next session. That is what keeps a closure that reconfigures from calling itself forever. (This covers calls made in the closure and in a `Task` it starts, not a `Task.detached`.)
+- **The SDK keeps the closure, never a value.** Read each value fresh inside it, so a setting changed between sessions is counted correctly. Read only current state: never store a value to compare with the next session.
+- **Keep it short.** It runs on the main thread at each return to the foreground. An asynchronous read (such as the notification settings) can finish in a `Task` started inside it; if the app goes to the background first, that value is sent after its session has ended.
+
+#### Migrating from the `severity` parameter
+
+`error(_:severity:code:)` still compiles and still records — the parameter is deprecated, not removed, so no published call breaks. The SDK maps what you pass to one of two stored levels before the event is buffered:
+
+| Passed to `error()`         | Sent and stored as |
+| --------------------------- | ------------------ |
+| `.error`, `.warning`, `.fatal` | `error`         |
+| `.info`, `.debug`           | `info`             |
+
+Replace `error(name, severity: .warning, code: code)` with `error(name, code: code)`, and `error(name, severity: .info, code: value)` with `info(name, detail: value)`. `.debug`, `.warning` and `.fatal` are marked `@available(*, deprecated)`, so Xcode points at every remaining call site.
+
+### Device settings
+
+A **device setting** is a session property your app reads from the device — its appearance, its text size, Low Power Mode, a permission's state — and sends as one `info()` in `onSessionStart`. **The SDK reads none of them**: its automatic context stays platform, OS version, device class, region, language and app version. Your app reads each one with its own code at the start of the session and sends it under its own name.
+
+[STARTER-SET.md](STARTER-SET.md), "Device settings (optional)", lists the settings worth proposing to the developer, with their names, values and the iOS and macOS code that reads each one (`session_time`, `appearance`, `text_size`, `low_power`, `clock_24h`, `size_class`, `<what>_permission`, `device_model`). The rules that matter when you write them:
+
+- **Optional, and only the ones the developer picks.** Propose the rows that fit the app; send only those. Write each setting as its own small function and call only the chosen ones from `onSessionStart` — never a helper that sends all of them. `device_model` and memory only when the developer asks for them. Each is stored as its own count, but where a day's slice of the automatic context holds a single session, its settings read together describe that session's device, and the more settings an app sends, the fuller that description.
+- **Only as its own `info()` in `onSessionStart`.** Never as another event's detail and never inside a name (`export_dark`, `recipe_load_low_power`).
+- **Read at the start of the session, current state only.** A setting changed mid-session counts from the next session on. Never store a value to compare with the next session.
+- **Permission states use the `perm` format** — [Detail formats](#detail-formats) has the mapping from each framework's status.
+- **They come out of the same budget** as every other name and value ([Detail formats](#detail-formats), "Mind the budget").
+- **Check the app's own disclosures.** Every device setting falls under the *Other Diagnostic Data* row you already declare for info events. The Trackless privacy pages describe what the SDK collects, and that stays true; once the app sends any device setting, the app's own privacy policy should not say that the app collects nothing about the device's settings.
 
 #### Reporting the device model
 
@@ -512,8 +730,10 @@ func hardwareModel() -> String {
     #endif
 }
 
-Trackless.configure(apiKey: "tl_your_api_key_here")
-Trackless.info("device_model", detail: hardwareModel())   // stored as "iphone17_1"
+// Only when the developer asked for the device model
+Trackless.configure(apiKey: apiKey, enabled: !apiKey.isEmpty, onSessionStart: {
+    Trackless.info("device_model", detail: hardwareModel())   // stored as "iphone17_1"
+})
 ```
 
 The dashboard's Info page then lists `device_model`, and its detail page shows sessions per model. Normalization turns `iPhone17,1` into `iphone17_1`; map identifiers to marketing names when you read the numbers, or in your own code before the call if you would rather see `iphone_16_pro`.
@@ -521,21 +741,10 @@ The dashboard's Info page then lists `device_model`, and its detail page shows s
 Three things to know before you add it:
 
 - **A model is not a device identifier.** `iPhone17,1` names a product line that millions of devices share, which is why it is allowed. A serial number, a device name (`UIDevice.current.name`), an IDFV or anything else that names *one* device is a device identifier, and the [Terms](https://tracklesstelemetry.com/terms#acceptable-use) forbid putting one in any field.
-- **Each model is one value in your app's daily budget of unique names and values.** Apple's list is short enough that this does not matter. If you ever derive the value from something longer-tailed, collapse the rare ones to `other` first — see the Android guide's version of this recipe.
-- **It changes what your app reports, so check your own disclosures.** The Trackless privacy pages say the SDK does not collect the device model, and that stays true; your privacy policy should not repeat that sentence about your app once you send one. No privacy-manifest entry is needed for the `sysctlbyname` call — it is not a required-reason API — and the value falls under the *Other Diagnostic Data* row you already declare for info events.
+- **Each model is one value in your app's daily budget** of 500 distinct name-and-value combinations, the one pool every event type shares: about 40 for an iPhone-only app, up to about 130 with iPad, more with Mac. If you ever derive the value from something longer-tailed, collapse the rare ones to `other` first — see the Android guide's version of this recipe.
+- **It changes what your app reports, so check your own disclosures.** The Trackless privacy pages say the SDK does not collect the device model, and that stays true. The model is a device setting like the others above: once your app sends it, your privacy policy should not say that the app collects nothing about the device or its settings. No privacy-manifest entry is needed for the `sysctlbyname` call — it is not a required-reason API — and the value falls under the *Other Diagnostic Data* row you already declare for info events.
 
 Like every info value, a model's count can be filtered by the other dimensions (region, language, OS version). In a small app a rare model in a small country can be a very small number of sessions. That is the reason the SDK does not send the model for you.
-
-#### Migrating from the `severity` parameter
-
-`error(_:severity:code:)` still compiles and still records — the parameter is deprecated, not removed, so no published call breaks. The SDK maps what you pass to one of two stored levels before the event is buffered:
-
-| Passed to `error()`         | Sent and stored as |
-| --------------------------- | ------------------ |
-| `.error`, `.warning`, `.fatal` | `error`         |
-| `.info`, `.debug`           | `info`             |
-
-Replace `error(name, severity: .warning, code: code)` with `error(name, code: code)`, and `error(name, severity: .info, code: value)` with `info(name, detail: value)`. `.debug`, `.warning` and `.fatal` are marked `@available(*, deprecated)`, so Xcode points at every remaining call site.
 
 ## 4. Event Naming Rules
 
@@ -555,6 +764,8 @@ All event fields (`name`, `detail`, `step`, `code`) are automatically normalized
 
 **Examples:** `"Sign Up Button"` → `"sign_up_button"`, `"ERR_001"` → `"err_001"`, `"Export!Clicked"` → `"export_clicked"`, `"Settings.Theme"` → `"settings.theme"`
 
+**Names across types:** names are separate per event type, so a reused name works, but use distinct names across types — a `settings` view and a `settings` feature are easy to read as one count. `error()` and `info()` share one wire type and must never share a name (see [Info](#info)).
+
 **Reserved prefix:** names starting with `trackless.` belong to what the SDK sends itself (`trackless.launch`, `trackless.hang`, `trackless.uncaught`). Passing one to `performance()`, `startTimer`, `measure`, `error()` or `info()` logs a warning once per process; it is still sent.
 
 ### Feature Grouping with Detail
@@ -569,7 +780,7 @@ Trackless.feature("theme", detail: "light")
 // Use detail for any choice-from-a-set scenario
 Trackless.feature("distance_preset", detail: "1_mile")
 Trackless.feature("distance_preset", detail: "2_miles")
-Trackless.feature("settings", detail: "notifications")
+Trackless.feature("share", detail: "message")
 ```
 
 **Detail is NOT a dot-suffix on the name.** This is the most common AI mistake — do not do this:
@@ -581,7 +792,170 @@ Trackless.feature("theme.light")
 Trackless.feature("distance_preset.1_mile")
 ```
 
-**Which types support grouping?** The `detail` parameter is supported on `feature` and `view` events. The dashboard's automatic donut-chart visualization applies to both.
+**Which types support grouping?** `feature`, `view` and `info` take a `detail`, and the dashboard groups each name's detail values for all three. `error` takes a `code` instead, grouped the same way.
+
+### Detail formats
+
+`TracklessDetail` writes detail values in documented shapes — a time of day, a bucket of a number, how something ended, a setting's state, an HTTP status, a `URLError` code, a permission's state or how the app was opened from outside. The dashboard shows each format in a chart suited to it, and the Agent pack recognizes them too. Each helper returns a plain `String` for the `detail:` or `code:` you already pass: no new event type, and nothing new on the wire.
+
+```swift
+// Time of day, in the device's local time
+Trackless.feature("brew_started", detail: TracklessDetail.hourOfDay())   // "hour.07"
+Trackless.feature("brew_started", detail: TracklessDetail.partOfDay())   // "part.morning"
+
+// A number, bucketed by the lower bound of each bucket
+Trackless.feature("checkout", detail: TracklessDetail.range(cart.count, from: [0, 1, 2, 6, 11]))   // 4 → "range.2to5"
+
+// How an operation ended, and a setting's state
+Trackless.feature("export", detail: TracklessDetail.outcome(.failed))   // "outcome.failed"
+Trackless.info("icloud_sync", detail: TracklessDetail.flag(settings.syncEnabled))   // "flag.on"
+
+// Error codes
+Trackless.error("feed_load_failed", code: TracklessDetail.httpStatus(404))          // "http.404"
+Trackless.error("photo_download_failed", code: TracklessDetail.urlError(urlError))  // .notConnectedToInternet → "urlerror.-1009"
+
+// A permission's state, as a session property in onSessionStart
+Trackless.info("location_permission", detail: TracklessDetail.permission(.limited))   // "perm.limited"
+
+// How the app was opened from outside, from the handler that opened it
+Trackless.feature("opened_from", detail: TracklessDetail.source(.widget))   // "source.widget"
+```
+
+| Helper | Writes | Values per name |
+| --- | --- | --- |
+| `hourOfDay(_ date: Date = .now)` | `hour.00` … `hour.23` | 24 |
+| `partOfDay(_ date: Date = .now)` | `part.night` (00–05), `part.morning` (06–11), `part.afternoon` (12–17), `part.evening` (18–23) | 4 |
+| `range(_ value: Int, from edges: [Int])` | `range.under0`, `range.1`, `range.2to5`, `range.11plus` | edges + 1, at most 17 |
+| `outcome(_ outcome: TracklessDetail.Outcome)` | `outcome.succeeded`, `outcome.failed`, `outcome.cancelled` | 3 |
+| `flag(_ isOn: Bool)` | `flag.on`, `flag.off` | 2 |
+| `httpStatus(_ code: Int) -> String?` | `http.100` … `http.599` | at most 500, in practice under 20 |
+| `urlError(_ error: URLError) -> String?` | `urlerror.-1009`, with its sign | in practice under 15 |
+| `permission(_ state: TracklessDetail.Permission)` | `perm.granted`, `perm.limited`, `perm.provisional`, `perm.denied`, `perm.undetermined` | 5 |
+| `source(_ source: TracklessDetail.Source)` | `source.widget`, `source.notification`, `source.deep_link`, `source.shortcut`, `source.spotlight`, `source.app_clip`, `source.other` | 7 |
+
+**Device-local time.** `hourOfDay` and `partOfDay` read the device's clock and time zone at the moment of the call; the time zone itself is never sent. Each row's date is the device's local date when the SDK sends it, on every platform, so an hour and its date agree except across midnight: a use just before midnight that is sent after it is filed under the next date and keeps its `hour.23`. Values are built from a Gregorian calendar's integer hour, so a device set to Arabic, Persian or Thai, or to a Buddhist or Islamic calendar, sends the same `hour.07`.
+
+**Mind the budget.** The budget is **one shared pool**: by default 500 distinct name-and-value combinations per app, per day, per environment, across every event type — views, features, funnel steps, performance names, errors and info, session properties and device settings included. Every format but `http` and `urlerror` has a small, fixed set of values, but they add up across names: twenty features sent by `hourOfDay()` use 480 of the app's whole 500 a day, leaving 20 for every other name and value of every type. For low-volume features, or when you split many features by time, prefer `partOfDay()`: four values per name, and bigger counts in each cell.
+
+**`hour` on a rarely used feature yields single-use cells.** Split a feature used a few times a day 24 ways and most cells hold one use, tied to an hour of a given date. Trackless applies no minimum count. Use `partOfDay()` for such features, or no time detail at all.
+
+**`range` is for a quantity in an action**, such as the items in this checkout, the minutes set or a file's size, never an attribute of the person (age, income, weight). A count of the person's accumulated items or history — plants owned, recipes saved, sessions so far — splits people by their history: don't send it. A fixed choice from a list (1, 2, 3, 7, 14 or 30 days) is a variant, sent as a plain detail (`3_days`), not a `range`.
+
+**`range` edges** are the ascending lower bounds of the buckets: 1 to 16 of them, each from 0 to 999,999,999, strictly ascending, with no edge above 99,999,999 followed directly by the next integer. Keep the same edges for a name: a name whose edges change holds the values of each set. A value below the first edge is `range.under<first>`; one at or above the last is `range.<last>plus`; otherwise it falls in the bucket from one edge up to one below the next, written `range.<lo>to<hi>`, or `range.<lo>` when that bucket holds one number. With the edges `[0, 1, 2, 6, 11]`:
+
+| Value | Detail | Label |
+| --- | --- | --- |
+| below 0 | `range.under0` | "Under 0" |
+| 0 | `range.0` | "0" |
+| 1 | `range.1` | "1" |
+| 2 to 5 | `range.2to5` | "2–5" |
+| 6 to 10 | `range.6to10` | "6–10" |
+| 11 and up | `range.11plus` | "11+" |
+
+**Invalid input returns `nil`.** `range` with invalid edges, `httpStatus` outside 100–599 and a `URLError` code of more than eight digits return `nil`, with one warning per helper per process, in debug builds only (silenced by `suppressWarnings`); a release build logs nothing. The event is then sent with no detail, never dropped. Nothing throws.
+
+**A format is just a string.** A value written by hand in the documented form — `"hour.07"`, `"outcome.failed"` — is shown the same way, so it works on SDK versions older than the helpers too. A name is shown in its format's chart only when every value it sent in the selected dates has that format; with one value in another form (`"hour.7"`), its values are shown as ordinary details.
+
+**Exact grammar and labels.** A value is a format only when it matches one of these exactly; the tag is everything before the first dot. The dashboard shows each value under its label, with the raw value kept beside it.
+
+| Tag | Values, exactly | Label |
+| --- | --- | --- |
+| `hour` | `hour.00` … `hour.23`, always two digits | "00:00" … "23:00" |
+| `part` | `part.night`, `part.morning`, `part.afternoon`, `part.evening` | "Night", "Morning", "Afternoon", "Evening" |
+| `range` | `range.under<n>`, `range.<n>`, `range.<lo>to<hi>`, `range.<n>plus` | "Under 0", "1", "2–5", "11+" |
+| `outcome` | `outcome.succeeded`, `outcome.failed`, `outcome.cancelled` | "Succeeded", "Failed", "Cancelled" |
+| `flag` | `flag.on`, `flag.off` | "On", "Off" |
+| `http` | `http.100` … `http.599`, always three digits | the code and its name, "404 Not Found", or the number alone for a code with no registered name ("499") |
+| `urlerror` | `urlerror.<code>` with its sign: `0`, or an optional `-` then 1 to 8 digits with no leading zero (`urlerror.-1009`) | its meaning, "Not connected to the internet", or the signed number alone for an unknown code ("-1023") |
+| `perm` | `perm.granted`, `perm.limited`, `perm.provisional`, `perm.denied`, `perm.undetermined` | "Granted", "Limited", "Provisional", "Denied", "Not asked yet" |
+| `source` | `source.widget`, `source.notification`, `source.deep_link`, `source.shortcut`, `source.spotlight`, `source.app_clip`, `source.other` | "Widget", "Notification", "Link", "Shortcut", "Spotlight", "App Clip", "Other" |
+
+In a `range` value every number is a non-negative integer with no leading zero (`0` itself is fine). `under<n>`, `<lo>to<hi>` (with `lo` below `hi`) and `<n>plus` take up to nine digits; a one-number bucket `<n>` takes up to eight. Labels group thousands with commas for every viewer: `range.10000to49999` is "10,000–49,999". The separator is `to`, not `-`, because the PII guard would strip `10000-49999` as a phone number, and it strips nine digits standing alone as an SSN — hence the eight-digit limit.
+
+Anything else is an ordinary detail value, shown as one: `hour.7`, `hour.24`, `day.mon`, `outcome.ok`, `range.5to2`, `range.2-5`, `range.05`, `http.99` and `http.0404` are not formats, nor are `urlerror.-123456789`, `perm.allowed`, `perm.prompt`, `source.icon` or `source.deeplink`.
+
+#### `perm`: a permission's state
+
+Send a permission's state as a session property from `onSessionStart`, one name per permission the app depends on: `notifications_permission`, `location_permission`, `photos_permission`. **The SDK imports no permission framework** — no UserNotifications, CoreLocation or Photos — so it stays Foundation-only and never draws App Store Connect purpose-string warnings into your binary. Your app already imports the framework for the permission it asks for; it reads the status there and maps it to a `TracklessDetail.Permission` case:
+
+| Framework status | `.granted` | `.limited` | `.provisional` | `.denied` | `.undetermined` |
+| --- | --- | --- | --- | --- | --- |
+| `UNAuthorizationStatus` (UserNotifications, from `notificationSettings()`) | `.authorized` | `.ephemeral` (App Clips) | `.provisional` | `.denied` | `.notDetermined` |
+| `CLAuthorizationStatus` with `accuracyAuthorization` (CoreLocation) | `.authorizedWhenInUse` or `.authorizedAlways` with `.fullAccuracy` | `.authorizedWhenInUse` or `.authorizedAlways` with `.reducedAccuracy` | — | `.denied`, `.restricted` | `.notDetermined` |
+| `PHAuthorizationStatus` (Photos, `authorizationStatus(for: .readWrite)`) | `.authorized` | `.limited` | — | `.denied`, `.restricted` | `.notDetermined` |
+
+```swift
+import CoreLocation
+import Photos
+import TracklessTelemetry
+
+func locationPermission(_ manager: CLLocationManager) -> TracklessDetail.Permission {
+    switch manager.authorizationStatus {
+    case .notDetermined: return .undetermined
+    case .denied, .restricted: return .denied
+    default: return manager.accuracyAuthorization == .reducedAccuracy ? .limited : .granted
+    }
+}
+
+func photosPermission() -> TracklessDetail.Permission {
+    switch PHPhotoLibrary.authorizationStatus(for: .readWrite) {
+    case .authorized: return .granted
+    case .limited: return .limited
+    case .notDetermined: return .undetermined
+    default: return .denied   // .denied, .restricted
+    }
+}
+
+// In onSessionStart:
+Trackless.info("location_permission", detail: TracklessDetail.permission(locationPermission(locationManager)))
+Trackless.info("photos_permission", detail: TracklessDetail.permission(photosPermission()))
+```
+
+STARTER-SET.md's device settings code has the notifications version, which reads `notificationSettings()` asynchronously.
+
+- **For any other permission**, map the same way: full access is `.granted`, a partial grant is `.limited`, refused or `.restricted` (parental controls, a device policy) is `.denied`, and not asked yet is `.undetermined`. `.provisional` is for quiet notifications only.
+- **Reading a status never prompts.** Read only permissions the app already asks for; never import a framework just to report its status.
+- **Counting the answers to the prompt** is a separate feature, `notifications_prompt`, sent from the code that receives the answer — and only when the prompt was actually shown. The system shows it only while the status is `.notDetermined`; any later request returns the stored answer with no prompt, and counting that would count every toggle of the app's own reminder switch. Never reuse the session property's name for it:
+
+  ```swift
+  func requestNotifications() async {
+      let center = UNUserNotificationCenter.current()
+      let before = await center.notificationSettings().authorizationStatus
+      guard let granted = try? await center.requestAuthorization(options: [.alert, .sound, .badge]) else { return }
+      if before == .notDetermined {   // the prompt was on screen
+          Trackless.feature("notifications_prompt", detail: TracklessDetail.permission(granted ? .granted : .denied))
+      }
+  }
+  ```
+
+  A request for `.provisional` authorization shows no prompt, so it sends nothing. Other permissions work the same way: check for `.notDetermined` before the request.
+
+#### `source`: how the app was opened from outside
+
+`source` is the detail of one feature, **`opened_from`**, sent from each handler that opens the app from outside: a widget's or a link's URL handler, the notification response, a Home Screen quick action or Shortcuts, a Spotlight result, the App Clip's handoff. Opening the app through one of them is something the person did, so it is a feature, not a session property.
+
+| Case | Value | Sent from |
+| --- | --- | --- |
+| `.widget` | `source.widget` | the URL handler, for a URL your widget's `widgetURL` or `Link` uses |
+| `.notification` | `source.notification` | `userNotificationCenter(_:didReceive:)`, when `actionIdentifier` is `UNNotificationDefaultActionIdentifier` |
+| `.deepLink` | `source.deep_link` | the URL handler for a universal link or your custom scheme (`onOpenURL`, `scene(_:openURLContexts:)`, `onContinueUserActivity(NSUserActivityTypeBrowsingWeb)`) |
+| `.shortcut` | `source.shortcut` | `windowScene(_:performActionFor:completionHandler:)` for a Home Screen quick action, or your App Intent's `perform()` when it opens the app |
+| `.spotlight` | `source.spotlight` | `onContinueUserActivity(CSSearchableItemActionType)` |
+| `.appClip` | `source.app_clip` | the full app's handler for an invocation it can tell came from its App Clip |
+| `.other` | `source.other` | any other route: Siri, Handoff, a Live Activity |
+
+```swift
+.onOpenURL { url in
+    // The URL is read here to choose the value, never sent.
+    let source: TracklessDetail.Source = url.host == "widget" ? .widget : .deepLink
+    Trackless.feature("opened_from", detail: TracklessDetail.source(source))
+    router.open(url)
+}
+```
+
+- **Never the link itself.** Not the URL, its path or query, a campaign or a referrer: read the URL in memory to choose one of the seven values, and send only the value. A link's origin is attribution, which Trackless does not measure.
+- **No value for a direct open.** An icon tap cannot be told from the app switcher, and the handlers run after the session has started, so direct opens are the sessions that sent no `opened_from`. Never send it from launch code or from `onSessionStart`.
+- **Every entry counts,** whether the app was already running or was launched by it. In a UIKit scene app, a cold launch delivers the URL, the shortcut item or the user activity in `scene(_:willConnectTo:options:)`'s `connectionOptions` instead of the later callbacks, so send it there too. SwiftUI's `onOpenURL` and `onContinueUserActivity` are called in both cases.
 
 ### Names Come From Finite Sets — Never Interpolate Runtime Values
 
@@ -597,7 +971,7 @@ Trackless.feature("export", detail: format) // only if format is a fixed set lik
 Trackless.view("product")
 ```
 
-This is enforced server-side: a per-app daily cardinality budget caps the number of distinct `(type, name, detail)` combinations. Once the budget is used up, events with **new** combinations are dropped for the rest of the day (already-seen names keep counting). An interpolated value burns the budget silently — moving it from `name` into `detail:` does not help, because `detail` is part of the tuple. If a value is unbounded, map it to a small closed set before recording, or leave it out.
+This is enforced server-side: a per-app daily cardinality budget caps the number of distinct `(type, name, detail)` combinations — by default 500 a day per environment, one pool shared by every event type. Once the budget is used up, events with **new** combinations are dropped for the rest of the day (already-seen names keep counting). An interpolated value burns the budget silently — moving it from `name` into `detail:` does not help, because `detail` is part of the tuple. If a value is unbounded, map it to a small closed set before recording, or leave it out.
 
 ## 5. Session Lifecycle
 
@@ -608,6 +982,7 @@ A session's boundaries differ by platform, because "the user stopped using the a
 - **Depth:** Session depth is **events per session**. Every non-session event increments it — views, features, funnel steps, performance measurements, errors and `info()` calls alike
 - **Duration:** Measured on the wall clock and clamped, so a clock change (NTP, time zone, manual adjustment) cannot produce a negative duration or one lasting a year
 - **Reconfiguring:** calling `configure()` again with any setting changed ends the session and starts a new one; calling it again with identical settings keeps the running session (§7)
+- **Session start hook:** `onSessionStart` is called once at each session start below, on the main actor, after the session has started ([Session properties: `onSessionStart`](#session-properties-onsessionstart))
 
 ### iOS
 
@@ -667,7 +1042,7 @@ if await Trackless.isConfigured {
 Trackless.setEnabled(false)   // Discards buffer and session, stops timers
 
 // Re-enable recording
-Trackless.setEnabled(true)    // Resumes with a new session
+Trackless.setEnabled(true)    // Resumes with a new session, and calls onSessionStart
 
 // Force flush
 await Trackless.flush()
@@ -684,7 +1059,7 @@ Keep calling `configure()` once at launch. When the key has to change while the 
 Trackless.configure(apiKey: newOrganizationKey)
 ```
 
-The current session ends, and its buffered events (including the session end) are sent under the previous key, endpoint and environment. A new session then starts under the new settings, exactly as at launch. A repeat call with identical settings is a no-op: it keeps the running session and buffer and only replaces `onError`, so a `configure()` that re-runs with the same arguments does not inflate session counts.
+The current session ends, and its buffered events (including the session end) are sent under the previous key, endpoint and environment. A new session then starts under the new settings, exactly as at launch. A repeat call with identical settings replaces `onError` and `onSessionStart` and otherwise does nothing: it keeps the running session and buffer and does not call the hook, so a `configure()` that re-runs with the same arguments does not inflate session counts.
 
 ## 8. Complete Integration Example
 
@@ -697,7 +1072,14 @@ import TracklessTelemetry
 @main
 struct ShopApp: App {
     init() {
-        Trackless.configure(apiKey: "tl_abc123def456")
+        let apiKey = Bundle.main.object(forInfoDictionaryKey: "TRACKLESS_API_KEY") as? String ?? ""
+        Trackless.configure(apiKey: apiKey, enabled: !apiKey.isEmpty, onSessionStart: {
+            ShownScreens.sessionStarted()   // the screen on top, after a return (§3, "Views")
+            // Session properties: sent at the start of every session, not once per launch
+            Trackless.info("tier", detail: Membership.shared.isPaid ? "paid" : "free")
+            // A device setting, here because the developer chose it (STARTER-SET.md, "Device settings")
+            Trackless.info("session_time", detail: TracklessDetail.partOfDay())
+        })
     }
 
     var body: some Scene {
@@ -715,6 +1097,11 @@ struct ShopApp: App {
                 ProfileView()
                     .trackView("profile")
                     .tabItem { Label("Profile", systemImage: "person") }
+            }
+            .onOpenURL { url in
+                // A link the app handles: the URL chooses the route, and is never sent
+                Trackless.feature("opened_from", detail: TracklessDetail.source(.deepLink))
+                Router.shared.open(url)
             }
         }
     }
@@ -793,7 +1180,7 @@ struct CheckoutFlow: View {
             do {
                 try await placeOrder()
                 Trackless.performance(
-                    "order_submission",
+                    "order_submit",
                     durationSeconds: CFAbsoluteTimeGetCurrent() - start
                 )
                 // When the order is placed, not in OrderConfirmation's onAppear:
@@ -802,7 +1189,7 @@ struct CheckoutFlow: View {
                 step = .confirmation
             } catch {
                 Trackless.error(
-                    "order_failed",
+                    "order_submit_failed",
                     code: String(describing: type(of: error))
                 )
             }
@@ -857,7 +1244,7 @@ Trackless collects **no user identifiers** and stores **only aggregate counts**:
 - **No performance measurement stored as its own record** — durations are aggregated server-side into statistical digests (t-digest); a row with very few samples approximates their values
 - **PII auto-stripping** — email addresses, phone numbers, and SSN patterns are automatically stripped from all event fields before buffering
 
-The only context collected is: platform (`"ios"`, or `"macos"` on a native AppKit build), OS version (major only, e.g., `"17"`), device class (phone/tablet/desktop), region (two-letter country code from `Locale.current`, e.g., `"US"`), language (ISO 639-1 code from `Locale.current`, e.g., `"en"`), app version, build number, and `sdkVersion` (automatically included, e.g., `"ios/0.7.0"` or `"macos/0.7.0"`). All are coarse, non-identifying dimensions.
+The only context collected is: platform (`"ios"`, or `"macos"` on a native AppKit build), OS version (major only, e.g., `"17"`), device class (phone/tablet/desktop), region (two-letter country code from `Locale.current`, e.g., `"US"`), language (ISO 639-1 code from `Locale.current`, e.g., `"en"`), app version, build number, and `sdkVersion` (automatically included, e.g., `"ios/0.8.0"` or `"macos/0.8.0"`). All are coarse, non-identifying dimensions.
 
 Every one of them is either a runtime property the OS exposes to every app (OS version, device class, locale, language) or a constant compiled into your app (version, build number, the `DEBUG` flag). Because the SDK reads no App Store receipt, a release build cannot tell an App Store install from TestFlight or a direct download; it sends no distribution channel at all.
 
@@ -880,44 +1267,34 @@ When submitting to the App Store, declare the following in App Store Connect (al
 | Category | Data Type | Why |
 |----------|-----------|-----|
 | Usage Data | Product Interaction | Feature counts, view counts, funnel steps |
-| Diagnostics | Other Diagnostic Data | Error and info events (name, level, code). Not *Crash Data* unless `captureUncaught` is on |
+| Diagnostics | Other Diagnostic Data | Error and info events (name, level, code), including the session properties and device settings your app sends. Not *Crash Data* unless `captureUncaught` is on |
 | Diagnostics | Crash Data | **Only when `captureUncaught` is on**: a count of uncaught exceptions by name, with no reason, call stack or `userInfo` |
 | Diagnostics | Performance Data | Performance metrics (a duration digest, not individual records; a row with very few samples approximates their values), including `trackless.launch` and `trackless.hang` when `measureLaunch` or `detectHangs` is on |
 
-ATT is **not required**. See [Section 22.7 of the SDK requirements](https://github.com/trackless-telemetry/platform/blob/main/docs/requirements/sdks.md#227-app-store-privacy-compliance-guidance) for full guidance.
+ATT is **not required**. See the [Privacy Guide](https://tracklesstelemetry.com/privacy-guide/#app-store) for the full App Store privacy answers.
 
 ## 10. API Key Management
 
-Store the API key securely. Do **not** hardcode it in source files committed to version control.
+The key goes xcconfig → Info.plist → `configure()`, exactly as in §2, and never into committed
+source — not as a literal, not as a placeholder shaped like a key. The xcconfig that holds it is
+listed in `.gitignore`; a CI build writes that file from its own secret store.
 
-**Recommended approaches:**
-
-1. **Xcode build configuration:**
-   ```swift
-   // Define in xcconfig or Info.plist
-   let apiKey = Bundle.main.infoDictionary?["TRACKLESS_API_KEY"] as? String ?? ""
-   Trackless.configure(apiKey: apiKey)
-   ```
-
-2. **Environment-based:**
-   ```swift
-   #if DEBUG
-   let apiKey = "tl_sandbox_key_here"
-   #else
-   let apiKey = "tl_production_key_here"
-   #endif
-   Trackless.configure(apiKey: apiKey)
-   ```
-
-The real key comes from the developer's Trackless dashboard (shown once at app creation) — ask for it rather than inventing a value.
+- **One key, both environments.** Each app has one key. Debug builds report `sandbox` and Release
+  builds `production` (§2, "Environment auto-detection"), so there is no separate sandbox key and
+  no `#if DEBUG` choice of key.
+- **No key yet:** leave the value empty, so `enabled: !apiKey.isEmpty` keeps recording off, and
+  tell the developer where the key goes.
+- **The real key** comes from the developer's Trackless dashboard, shown once at app creation —
+  ask for it rather than inventing a value. A regenerated key replaces the old one at once (§12,
+  HTTP 401).
 
 ## 11. Verify the Integration
 
-An agent can verify the integration end-to-end without human help: enable debug logging, record one event, force a flush, and read the unified log.
+An agent can verify the integration end-to-end without human help once the real key is in the xcconfig: enable debug logging, record one event, force a flush, and read the unified log. With no key, nothing is sent; check the `dropped … — not recording` lines instead, and say in your report that sends could not be verified.
 
 ```swift
 Trackless.configure(
-    apiKey: "...", // the real key, from the developer
+    apiKey: apiKey,      // the real key, from Info.plist (§2)
     debugLogging: true
 )
 
@@ -938,10 +1315,14 @@ Look for these signals, in order:
 | ---------------------------------------------------------------------- | ---------------------------------------------------- |
 | `[Trackless] configured — env=sandbox flush=60s`                       | `configure()` ran (iOS does not log the endpoint)    |
 | `[Trackless] feature — integration_test`                               | the event was recorded and buffered                  |
+| `[Trackless] info — tier detail=paid`                                  | a session property sent from `onSessionStart`        |
+| `[Trackless] error — feed_load_failed code=http.503`                   | an error with its code                               |
 | `[Trackless] flush success — HTTP 200`                                 | the ingest endpoint accepted the batch — **success** |
 | `[Trackless] flush failed — HTTP ...` or `[Trackless] flush rejected — HTTP ...` | the send failed — decode with Section 12   |
 
 iOS logs no pre-send "flush — N events" line — `flush success` is the signal to wait for. Debug lines are logged at `.info` level and appear only with `debugLogging: true`. Failure lines are logged as warnings and appear unless `suppressWarnings: true`.
+
+**Then check the session start hook.** Send the app to the background and bring it back (on macOS, wait out `sessionIdleTimeoutSeconds`, or lower it while testing): the `info —` lines from `onSessionStart` should appear again, once, for the new session.
 
 The human-visible confirmation: once the first event lands, the app's getting-started checklist in the Trackless dashboard marks **"See your first feature data"** as complete.
 

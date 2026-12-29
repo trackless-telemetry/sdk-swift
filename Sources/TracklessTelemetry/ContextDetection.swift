@@ -18,7 +18,7 @@ import UIKit
 enum ContextDetection {
 
     /// The version this build reports, without the platform prefix.
-    private static let version = "0.7.0"
+    private static let version = "0.8.0"
 
     /// The `platform` dimension for this build.
     ///
@@ -32,22 +32,30 @@ enum ContextDetection {
     static let platform = "ios"
     #endif
 
-    /// `<platform>/<version>`, e.g. `"macos/0.7.0"`. One Swift package publishes
+    /// `<platform>/<version>`, e.g. `"macos/0.8.0"`. One Swift package publishes
     /// both, so the version after the slash is the same on either platform.
     static let sdkVersion = "\(platform)/\(version)"
 
-    /// Detect coarse device context. Captured once at configure time.
-    static func detect() -> TracklessEventContext {
-        detectReportingOmissions().context
+    /// Detect coarse device context, reading the device class on the main
+    /// actor if it is not cached yet.
+    static func detect() async -> TracklessEventContext {
+        detectReportingOmissions(deviceClass: await readDeviceClass()).context
     }
 
-    /// `detect()`, plus the names of the fields left out because ingest would
-    /// reject them (see `omittingInvalid(_:)`).
-    static func detectReportingOmissions() -> (context: TracklessEventContext, omitted: [String]) {
+    /// Detect coarse device context, captured once at configure time, plus the
+    /// names of the fields left out because ingest would reject them (see
+    /// `omittingInvalid(_:)`).
+    ///
+    /// - Parameter deviceClass: the device class, read on the main actor
+    ///   (`cachedDeviceClass` or `readDeviceClass()`), since UIKit's idiom
+    ///   may not be read from the SDK's actor.
+    static func detectReportingOmissions(
+        deviceClass: String?
+    ) -> (context: TracklessEventContext, omitted: [String]) {
         omittingInvalid(TracklessEventContext(
             platform: platform,
             osVersion: detectOsVersion(),
-            deviceClass: detectDeviceClass(),
+            deviceClass: deviceClass,
             region: detectRegion(),
             language: detectLanguage(),
             appVersion: detectAppVersion(),
@@ -129,10 +137,58 @@ enum ContextDetection {
         return "\(version.majorVersion)"
     }
 
-    /// Detect device class from UIDevice.current.userInterfaceIdiom.
-    private static func detectDeviceClass() -> String? {
+    // MARK: - Device class
+
+    /// The device class once read, for the life of the process: the idiom
+    /// never changes while the app runs. Nil until the first read.
+    private static let deviceClassCache = DeviceClassCache()
+
+    /// The device class if it can be had without a suspension point: on macOS
+    /// always, on UIKit platforms once it has been read on the main actor.
+    /// The outer optional is nil when it has not been read yet.
+    static var cachedDeviceClass: String?? {
         #if os(iOS) || os(tvOS) || os(visionOS)
-        let idiom = UIDevice.current.userInterfaceIdiom
+        return deviceClassCache.value
+        #elseif os(macOS)
+        return .some("desktop")
+        #else
+        return .some(nil)
+        #endif
+    }
+
+    /// Read the device class now when the caller is on the main thread, so
+    /// the actor's `configure` finds it cached and never has to hop to the
+    /// main actor. Called by `Trackless.configure`, which apps call from the
+    /// main thread almost always; off it, this does nothing.
+    static func primeDeviceClass() {
+        #if os(iOS) || os(tvOS) || os(visionOS)
+        guard Thread.isMainThread, deviceClassCache.value == nil else { return }
+        let read = MainActor.assumeIsolated { deviceClassOnMain() }
+        deviceClassCache.store(read)
+        #endif
+    }
+
+    /// The device class, reading it on the main actor if nothing has yet.
+    static func readDeviceClass() async -> String? {
+        if let cached = cachedDeviceClass { return cached }
+        #if os(iOS) || os(tvOS) || os(visionOS)
+        let read = await MainActor.run { deviceClassOnMain() }
+        deviceClassCache.store(read)
+        return read
+        #else
+        return nil
+        #endif
+    }
+
+    #if os(iOS) || os(tvOS) || os(visionOS)
+    /// `UIDevice` is main-actor isolated, so the idiom is read there.
+    @MainActor
+    private static func deviceClassOnMain() -> String? {
+        deviceClass(for: UIDevice.current.userInterfaceIdiom)
+    }
+
+    /// Map an idiom to the `deviceClass` dimension. Pure.
+    static func deviceClass(for idiom: UIUserInterfaceIdiom) -> String? {
         switch idiom {
         case .phone:
             return "phone"
@@ -144,17 +200,17 @@ enum ContextDetection {
             return "desktop"
         case .carPlay:
             return nil
+        case .vision:
+            return nil
         case .unspecified:
             return nil
         @unknown default:
             return nil
         }
-        #elseif os(macOS)
-        return "desktop"
-        #else
-        return nil
-        #endif
     }
+    #endif
+
+    // MARK: - Locale and bundle
 
     /// Extract country code from system Locale (e.g., "US").
     /// Derived from system setting, NOT from IP address.
@@ -188,5 +244,26 @@ enum ContextDetection {
     /// Build number from Bundle.main (e.g., "42").
     private static func detectBuildNumber() -> String? {
         Bundle.main.infoDictionary?["CFBundleVersion"] as? String
+    }
+}
+
+/// The device class read once per process. A class with a lock rather than an
+/// actor, so a cached read needs no suspension point.
+final class DeviceClassCache: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored: String??
+
+    /// Nil until `store(_:)` has run; then the stored device class, which may
+    /// itself be nil.
+    var value: String?? {
+        lock.lock()
+        defer { lock.unlock() }
+        return stored
+    }
+
+    func store(_ deviceClass: String?) {
+        lock.lock()
+        defer { lock.unlock() }
+        stored = .some(deviceClass)
     }
 }

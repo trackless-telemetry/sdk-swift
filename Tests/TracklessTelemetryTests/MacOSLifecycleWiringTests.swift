@@ -123,8 +123,8 @@ struct MacOSLifecycleWiringTests {
     }
 
     @Test("The macOS build reports platform macos and an sdkVersion to match")
-    func macOSReportsItsOwnPlatform() {
-        let ctx = ContextDetection.detect()
+    func macOSReportsItsOwnPlatform() async {
+        let ctx = await ContextDetection.detect()
         #expect(ctx.platform == "macos")
         #expect(ctx.sdkVersion?.hasPrefix("macos/") == true)
         #expect(ctx.deviceClass == "desktop")

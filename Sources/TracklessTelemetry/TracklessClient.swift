@@ -16,6 +16,9 @@ struct TracklessConfig: Sendable {
     let environment: TracklessEnvironment?
     let enabled: Bool
     let onError: (@Sendable (Error) -> Void)?
+    /// Called on the main actor at the start of every session. A closure, so
+    /// it is not a setting: an identical reconfigure replaces it.
+    let onSessionStart: (@MainActor @Sendable () -> Void)?
     let flushIntervalSeconds: TimeInterval
     let debugLogging: Bool
     let suppressWarnings: Bool
@@ -46,6 +49,7 @@ struct TracklessConfig: Sendable {
         environment: TracklessEnvironment? = nil,
         enabled: Bool = true,
         onError: (@Sendable (Error) -> Void)? = nil,
+        onSessionStart: (@MainActor @Sendable () -> Void)? = nil,
         flushIntervalSeconds: TimeInterval = 60,
         debugLogging: Bool = false,
         suppressWarnings: Bool = false,
@@ -62,6 +66,7 @@ struct TracklessConfig: Sendable {
         self.environment = environment
         self.enabled = enabled
         self.onError = onError
+        self.onSessionStart = onSessionStart
         self.flushIntervalSeconds = flushIntervalSeconds
         self.debugLogging = debugLogging
         self.suppressWarnings = suppressWarnings
@@ -84,11 +89,13 @@ struct TracklessConfig: Sendable {
 ///
 /// Usage:
 /// ```swift
-/// Trackless.configure(apiKey: "tl_xxxxxxxxxxxxxxxx")
+/// // The key comes from Info.plist (set from an xcconfig), never a literal in source.
+/// let apiKey = Bundle.main.object(forInfoDictionaryKey: "TRACKLESS_API_KEY") as? String ?? ""
+/// Trackless.configure(apiKey: apiKey, enabled: !apiKey.isEmpty)
 ///
 /// Trackless.view("Home")
 /// Trackless.feature("export", detail: "csv")
-/// Trackless.error("api_timeout", code: "TIMEOUT_500")
+/// Trackless.error("feed_load_failed", code: "timeout")
 /// Trackless.info("tier", detail: "paid")
 /// ```
 public final class Trackless: Sendable {
@@ -135,6 +142,14 @@ public final class Trackless: Sendable {
 
     private static let state = TracklessState()
 
+    /// Deliver a `TracklessDetail` helper's warning through the SDK's usual
+    /// channel, so `suppressWarnings` silences it like any other.
+    static func detailWarning(_ message: String) {
+        Task {
+            await state.warnFromDetailHelper(message)
+        }
+    }
+
     // MARK: - State
 
     /// Whether the SDK has been configured and is ready to record events.
@@ -150,8 +165,24 @@ public final class Trackless: Sendable {
     /// other setting) ends the current session and sends its buffered events
     /// under the previous key before the new settings take effect; calling it
     /// again with identical settings keeps the current session and only
-    /// replaces `onError`.
+    /// replaces `onError` and `onSessionStart`.
     ///
+    /// - Parameter onSessionStart: Called once at the start of every session,
+    ///   on the main actor, after the session has started, so every event sent
+    ///   inside it is counted in the new session. A session starts at this
+    ///   call, on each return to the foreground (iOS), at the first activation
+    ///   after the idle timeout (macOS), after a `configure()` with changed
+    ///   settings and after `setEnabled(true)`. Never called while recording
+    ///   is disabled, and not called by a `configure()` with identical
+    ///   settings, which only replaces it. A session that this closure itself
+    ///   starts (a `configure()` with changed settings, or `setEnabled(true)`,
+    ///   called from inside it) does not call it again; the closure that
+    ///   configure installed runs at the next session. The call is asynchronous: when
+    ///   `configure()` runs in a SwiftUI `App.init`, the first call comes after
+    ///   `init` returns, possibly before the first window exists. Send session
+    ///   properties here — `info()` values such as the plan or a device
+    ///   setting — read fresh each time. The SDK keeps the closure, never a
+    ///   value.
     /// - Parameter sessionIdleTimeoutSeconds: **macOS only.** How long the app
     ///   may sit inactive before the current session ends; the next activation
     ///   starts a fresh one. Clamped to 30–3600 seconds, with one warning when it
@@ -188,6 +219,7 @@ public final class Trackless: Sendable {
         environment: TracklessEnvironment? = nil,
         enabled: Bool = true,
         onError: (@Sendable (Error) -> Void)? = nil,
+        onSessionStart: (@MainActor @Sendable () -> Void)? = nil,
         flushIntervalSeconds: TimeInterval = 60,
         debugLogging: Bool = false,
         suppressWarnings: Bool = false,
@@ -203,12 +235,16 @@ public final class Trackless: Sendable {
         if measureLaunch {
             state.armLaunch()
         }
+        // On the main thread (where apps configure), so the actor finds the
+        // device class cached and needs no hop to the main actor for it.
+        ContextDetection.primeDeviceClass()
         let config = TracklessConfig(
             apiKey: apiKey,
             endpoint: endpoint,
             environment: environment,
             enabled: enabled,
             onError: onError,
+            onSessionStart: onSessionStart,
             flushIntervalSeconds: flushIntervalSeconds,
             debugLogging: debugLogging,
             suppressWarnings: suppressWarnings,
@@ -221,8 +257,9 @@ public final class Trackless: Sendable {
             captureUncaught: captureUncaught
         )
         let timerCutoff = state.timers.currentSequence
+        let fromHook = SessionStartHookScope.isRunning
         Task {
-            await state.configure(config, timerCutoff: timerCutoff)
+            await state.configure(config, timerCutoff: timerCutoff, fromSessionStartHook: fromHook)
         }
     }
 
@@ -408,6 +445,13 @@ public final class Trackless: Sendable {
         }
     }
 
+    /// The debug log's label for the value an `error()` or `info()` carries:
+    /// `detail` for an info event (the `detail:` the app passed), `code` for an
+    /// error. Both travel in the wire's `code` field.
+    static func debugValueLabel(_ stored: TracklessErrorSeverity) -> String {
+        stored == .info ? "detail" : "code"
+    }
+
     /// Map a severity a caller passed to the one that goes on the wire.
     ///
     /// Mirrors `storedSeverity()` in `@trackless/shared-config`, which ingest
@@ -426,11 +470,12 @@ public final class Trackless: Sendable {
     }
 
     /// Toggle event recording. Disabling discards buffered data and drops the session without
-    /// sending its end; enabling again starts a new session.
+    /// sending its end; enabling again starts a new session, and calls `onSessionStart`.
     public static func setEnabled(_ isEnabled: Bool) {
         let timerCutoff = state.timers.currentSequence
+        let fromHook = SessionStartHookScope.isRunning
         Task {
-            await state.setEnabled(isEnabled, timerCutoff: timerCutoff)
+            await state.setEnabled(isEnabled, timerCutoff: timerCutoff, fromSessionStartHook: fromHook)
         }
     }
 
@@ -579,6 +624,15 @@ actor TracklessState {
     private var debugLogging: Bool = false
     private var suppressWarnings: Bool = false
 
+    /// The app's `onSessionStart` closure. The SDK holds the closure only,
+    /// never a value it reads.
+    private var onSessionStart: (@MainActor @Sendable () -> Void)?
+
+    /// Which session `onSessionStart` may still be called for. Read on the
+    /// main actor just before the call, so a session that ended, or a disable,
+    /// between the start and the main actor's turn cancels the call.
+    private nonisolated let sessionStartGate = SessionStartGate()
+
     /// macOS idle timeout. Unused on iOS, where background ends the session.
     private var sessionIdleTimeoutSeconds: TimeInterval = Trackless.defaultSessionIdleTimeoutSeconds
 
@@ -641,9 +695,10 @@ actor TracklessState {
     /// call is one of two things:
     ///
     /// - **Identical settings** — an app calling `configure()` from a view or
-    ///   scene that re-runs. The session and buffer stay; only `onError` is
-    ///   replaced, since closures cannot be compared. Starting a new session
-    ///   here would inflate the session count.
+    ///   scene that re-runs. The session and buffer stay; only `onError` and
+    ///   `onSessionStart` are replaced, since closures cannot be compared, and
+    ///   `onSessionStart` is not called. Starting a new session here would
+    ///   inflate the session count.
     /// - **Anything different** — typically a new API key when the user
     ///   switches organization. The running session ends, and it and everything
     ///   buffered under it are flushed under the *previous* key, endpoint,
@@ -660,13 +715,32 @@ actor TracklessState {
     /// - Parameter timerCutoff: the open-timer sequence number captured when the
     ///   caller invoked `Trackless.configure`. A changed configuration discards
     ///   the timers started up to it; nil discards every one.
-    func configure(_ config: TracklessConfig, timerCutoff: UInt64? = nil) async {
+    /// - Parameter fromSessionStartHook: true when the call was made from
+    ///   inside `onSessionStart`. The session it starts then does not call the
+    ///   hook — the replaced hook runs at the next session — so a hook that
+    ///   reconfigures cannot recurse. Defaults to the task-local the hook's
+    ///   own tasks inherit.
+    func configure(
+        _ config: TracklessConfig,
+        timerCutoff: UInt64? = nil,
+        fromSessionStartHook: Bool = SessionStartHookScope.isRunning
+    ) async {
+        // UIKit's idiom is read on the main actor. Cached when `Trackless.configure`
+        // ran on the main thread; otherwise this suspends, once per process,
+        // before anything below reads or changes the current configuration.
+        let deviceClass: String?
+        if let cached = ContextDetection.cachedDeviceClass {
+            deviceClass = cached
+        } else {
+            deviceClass = await ContextDetection.readDeviceClass()
+        }
         let resolvedEnvironment = config.environment ?? Trackless.detectEnvironment()
 
         var retired: (target: FlushTarget, session: SessionManager)?
         if configured && !destroyed {
             if hasSameSettings(config, environment: resolvedEnvironment) {
                 onError = config.onError
+                onSessionStart = config.onSessionStart
                 if debugLogging {
                     logger.info("[Trackless] configure — settings unchanged, keeping the current session")
                 }
@@ -682,6 +756,7 @@ actor TracklessState {
         }
 
         // Clean up previous state
+        sessionStartGate.close()
         timerState.cancelTimer()
         idleTimerState.cancelTimer()
         cleanupObserver()
@@ -691,6 +766,7 @@ actor TracklessState {
         endpoint = config.endpoint
         environment = resolvedEnvironment
         onError = config.onError
+        onSessionStart = config.onSessionStart
         flushIntervalSeconds = config.flushIntervalSeconds
         debugLogging = config.debugLogging
         suppressWarnings = config.suppressWarnings
@@ -709,7 +785,7 @@ actor TracklessState {
 
         buffer = EventBuffer()
         circuitBreaker = CircuitBreaker()
-        let detected = ContextDetection.detectReportingOmissions()
+        let detected = ContextDetection.detectReportingOmissions(deviceClass: deviceClass)
         context = detected.context
         for field in detected.omitted { warn(ContextDetection.omittedWarning(field)) }
         session = SessionManager(clock: clock)
@@ -734,8 +810,9 @@ actor TracklessState {
             warn("launchThresholdSeconds is not a positive number — trackless.launch is sent without a threshold")
         }
 
+        var started: SessionStartGate.Generation?
         if enabled {
-            await startNewSession()
+            started = await startNewSession()
             startPeriodicFlush()
             addLifecycleObservers()
             startHangDetectionIfWanted()
@@ -743,6 +820,9 @@ actor TracklessState {
         // A launch the probe measured before this configure ran (the tasks
         // behind configure and the activation are unordered) is delivered now.
         await deliverLaunch()
+        if !fromSessionStartHook {
+            await callSessionStartHook(started)
+        }
 
         if let retired {
             if let result = await retired.session.end() {
@@ -1189,7 +1269,7 @@ actor TracklessState {
         ))
         if debugLogging {
             if let normalizedCode {
-                logger.info("[Trackless] \(stored.rawValue, privacy: .public) — \(normalized, privacy: .public) code=\(normalizedCode, privacy: .public)")
+                logger.info("[Trackless] \(stored.rawValue, privacy: .public) — \(normalized, privacy: .public) \(Trackless.debugValueLabel(stored), privacy: .public)=\(normalizedCode, privacy: .public)")
             } else {
                 logger.info("[Trackless] \(stored.rawValue, privacy: .public) — \(normalized, privacy: .public)")
             }
@@ -1204,13 +1284,20 @@ actor TracklessState {
     /// - Parameter timerCutoff: the open-timer sequence number captured when the
     ///   caller invoked `Trackless.setEnabled`. Disabling discards the timers
     ///   started up to it; nil discards every one.
-    func setEnabled(_ enabled: Bool, timerCutoff: UInt64? = nil) async {
+    /// - Parameter fromSessionStartHook: as for `configure`: a re-enable from
+    ///   inside `onSessionStart` starts a session without calling the hook.
+    func setEnabled(
+        _ enabled: Bool,
+        timerCutoff: UInt64? = nil,
+        fromSessionStartHook: Bool = SessionStartHookScope.isRunning
+    ) async {
         self.enabled = enabled
         // Synchronously, before any suspension: disabling must stop an uncaught
         // send at once, and re-enabling points it at the configuration again.
         refreshUncaughtCapture()
         if !enabled {
             // Drop the session rather than end it: an opt-out must not lead to a later send.
+            sessionStartGate.close()
             timers.discardAll(through: timerCutoff)
             await buffer.clear()
             await session.destroy()
@@ -1225,16 +1312,20 @@ actor TracklessState {
             // Remove first: re-enabling twice would otherwise register a second
             // set of observers on top of the first.
             cleanupObserver()
-            await startNewSession()
+            let started = await startNewSession()
             startPeriodicFlush()
             addLifecycleObservers()
             startHangDetectionIfWanted()
+            if !fromSessionStartHook {
+                await callSessionStartHook(started)
+            }
         }
     }
 
     func destroy() async {
         guard !destroyed else { return }
         destroyed = true
+        sessionStartGate.close()
         refreshUncaughtCapture()
 
         await endCurrentSession()
@@ -1253,6 +1344,12 @@ actor TracklessState {
 
     private func canRecord() -> Bool {
         enabled && !destroyed && configured
+    }
+
+    /// A `TracklessDetail` helper's one-time warning. The message never quotes
+    /// the caller's value.
+    func warnFromDetailHelper(_ message: String) {
+        warn(message)
     }
 
     private func warn(_ message: String) {
@@ -1310,11 +1407,37 @@ actor TracklessState {
         return normalized
     }
 
-    private func startNewSession() async {
+    /// Start a session unless one is running.
+    ///
+    /// - Returns: the new session's generation for `callSessionStartHook`, or
+    ///   nil when a session was already running (so no hook call is due).
+    @discardableResult
+    private func startNewSession() async -> SessionStartGate.Generation? {
         let started = await session.start()
-        if started {
-            warnedBufferFull = false
-            await addToBuffer(TracklessEvent(type: .session, name: "start"))
+        guard started else { return nil }
+        warnedBufferFull = false
+        let generation = sessionStartGate.open()
+        await addToBuffer(TracklessEvent(type: .session, name: "start"))
+        return generation
+    }
+
+    /// Call `onSessionStart` for the session `generation` started, on the main
+    /// actor, once that session's start is recorded.
+    ///
+    /// Awaited, so the caller resumes after the closure has returned; the
+    /// events it sends hop back to this actor as their own tasks and land in
+    /// the session that is current then, the new one. The gate is checked on
+    /// the main actor, at the call: a session that ended, a `setEnabled(false)`,
+    /// a `destroy()` or a reconfigure in the meantime cancels it, so the closure
+    /// is never called while disabled and never for a session already over.
+    private func callSessionStartHook(_ generation: SessionStartGate.Generation?) async {
+        guard let generation, let hook = onSessionStart else { return }
+        let gate = sessionStartGate
+        await MainActor.run {
+            guard gate.isCurrent(generation) else { return }
+            SessionStartHookScope.$isRunning.withValue(true) {
+                hook()
+            }
         }
     }
 
@@ -1328,6 +1451,7 @@ actor TracklessState {
         // to end, but may still hold timers started since.
         timers.discardAll(through: timerCutoff)
         guard let result = await session.end() else { return }
+        sessionStartGate.close()
         await featureFirstUses.clear()
         await errorFirstOccurrences.clear()
         await addToBuffer(Self.sessionEndEvent(result))
@@ -1652,19 +1776,21 @@ actor TracklessState {
         idleTimerState.cancelTimer()
 
         guard let deadline else {
-            await startNewSession()
-            if debugLogging {
+            let started = await startNewSession()
+            if debugLogging, started != nil {
                 logger.info("[Trackless] became active — started new session")
             }
+            await callSessionStartHook(started)
             return
         }
 
         if stamp >= deadline {
             await endCurrentSession(timerCutoff: timerCutoff)
-            await startNewSession()
+            let started = await startNewSession()
             if debugLogging {
                 logger.info("[Trackless] became active past the idle boundary — ended and restarted the session")
             }
+            await callSessionStartHook(started)
         } else {
             await session.clearInactiveMark()
             if debugLogging {
@@ -1876,6 +2002,55 @@ final class ObserverState: @unchecked Sendable {
         observers = []
         lock.unlock()
         return current
+    }
+}
+
+// MARK: - Session Start Hook Scope
+
+/// Whether the current code runs inside `onSessionStart`.
+///
+/// Bound while the closure runs. `Trackless.configure` and
+/// `Trackless.setEnabled` read it synchronously at the call, and a `Task` the
+/// closure starts inherits it, so a session started from inside the hook does
+/// not call the hook again: the replaced closure runs at the next session.
+enum SessionStartHookScope {
+    @TaskLocal static var isRunning = false
+}
+
+// MARK: - Session Start Gate (thread-safe)
+
+/// Which session the `onSessionStart` closure may still be called for.
+///
+/// Opened, with a new generation, when a session starts; closed when it ends,
+/// when recording is disabled, on `destroy()` and on a reconfigure. The call
+/// on the main actor goes ahead only while its generation is still the open
+/// one. Holds a counter, never anything the closure reads.
+final class SessionStartGate: @unchecked Sendable {
+    typealias Generation = UInt64
+
+    private let lock = NSLock()
+    private var latest: Generation = 0
+    private var current: Generation?
+
+    /// Open the gate for a new session and return its generation.
+    func open() -> Generation {
+        lock.lock()
+        defer { lock.unlock() }
+        latest &+= 1
+        current = latest
+        return latest
+    }
+
+    func close() {
+        lock.lock()
+        current = nil
+        lock.unlock()
+    }
+
+    func isCurrent(_ generation: Generation) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return current == generation
     }
 }
 

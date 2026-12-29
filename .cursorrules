@@ -1,14 +1,15 @@
 # Trackless Swift SDK (iOS and macOS) — AI Integration Rules
 
-This package is `TracklessTelemetry`, a privacy-first iOS/macOS analytics SDK. One package covers both platforms. See GUIDE.md in this directory for the complete integration guide; §5 covers the session lifecycle, which differs on macOS.
+This package is `TracklessTelemetry`, a privacy-first iOS/macOS analytics SDK. One package covers both platforms. GUIDE.md in this directory is the authoritative integration guide; follow it where these rules are shorter. §5 covers the session lifecycle, which differs on macOS.
 
 ## Quick Reference
 
 1. Install via SPM: `https://github.com/trackless-telemetry/sdk-swift` (latest release)
-2. Configure once at app launch with just an API key:
+2. Configure once at app launch, with the key read from Info.plist (`TRACKLESS_API_KEY` = `$(TRACKLESS_API_KEY)`, set from an xcconfig kept out of git — GUIDE.md §2), never a literal in source:
    ```swift
    import TracklessTelemetry
-   Trackless.configure(apiKey: "tl_your_api_key_here")
+   let apiKey = Bundle.main.object(forInfoDictionaryKey: "TRACKLESS_API_KEY") as? String ?? ""
+   Trackless.configure(apiKey: apiKey, enabled: !apiKey.isEmpty)
    ```
 3. Call typed event methods anywhere:
    - `Trackless.view("home")` — screen views (optional detail: `Trackless.view("settings", detail: "profile")`)
@@ -17,18 +18,20 @@ This package is `TracklessTelemetry`, a privacy-first iOS/macOS analytics SDK. O
    - `Trackless.performance("api_fetch", durationSeconds: 0.342)` — timing in seconds (optional threshold: `Trackless.performance("api_fetch", durationSeconds: 0.342, thresholdSeconds: 2.0)`)
    - `Trackless.error("payment_failed", code: "DECLINED")` — something went wrong; counts toward errors per session and every alert
    - `Trackless.info("tier", detail: "paid")` — something worth counting that the user did not do and that did not go wrong; never counts toward errors or alerts
-   - `Trackless.startTimer("checkout")` / `Trackless.stopTimer("checkout", thresholdSeconds: 2.0)` / `Trackless.cancelTimer("checkout")`, or `try await Trackless.measure("feed_load") { try await api.fetchFeed() }` — timing without reading a clock yourself; session end discards open timers
+   - `Trackless.startTimer("checkout")` / `Trackless.stopTimer("checkout", thresholdSeconds: 2.0)` / `Trackless.cancelTimer("checkout")`, or `try await Trackless.measure("feed_load") { try await api.fetchFeed() }` — timing without reading a clock yourself; session end discards open timers. Time successful operations only: `cancelTimer` on failure (`measure` sends nothing when the closure throws), and count the failure with `error()`; time a `Result`-returning function with `startTimer` / `stopTimer`
 
 ## Important Rules
 
+- Instrument to the starter set: read STARTER-SET.md in this directory and write the event plan (`TRACKLESS.md`) before writing code, then ask the developer its questions (API key, opt-ins, device settings, thresholds) in one message
 - Do NOT create an analytics wrapper class (`Analytics.swift`, `AnalyticsService`, `TelemetryManager`) — `Trackless` is already a thread-safe static singleton; call it directly
 - `detail:` is a SEPARATE parameter, never concatenated into the name: `Trackless.feature("export", detail: "csv")`, not `Trackless.feature("export_csv")` — the dashboard groups detail distributions per name
 - `funnel()` counts every call, in the same session or a later one — send a step from the code that completes it (the tap, the submitted form, the confirmed order), never from `body`, `onAppear`, `.task` or a reload that can run more than once for one visit. Steps are counted separately; nothing links one to the next. When upgrading an existing integration to 0.7.0, move any funnel call that sits in such a path first: earlier versions counted it once per session
-- Two levels only: `error(_:code:)` for what went wrong, `info(_:detail:)` for what did not. Call `info()` once per session for a property you want a session split on (`Trackless.info("tier", detail: store.isPaid ? "paid" : "free")`) — it counts sessions, not people. Report configuration many sessions share, never anything about the person. Never share a name between `error()` and `info()`
+- Two levels only: `error(_:code:)` for what went wrong, `info(_:detail:)` for what did not. Name an error `<operation>_failed` after what the person or app was trying to do (`plant_sync_failed`, `photo_upload_failed`), not the internal step; the code says how it failed. Send a property you want sessions split on from `configure(..., onSessionStart: { Trackless.info("tier", detail: store.isPaid ? "paid" : "free") })`, never right after `configure()`: a session restarts on every return to the foreground, and the SDK calls the closure (on the main actor) at the start of every session. It counts sessions, not people. Report configuration many sessions share, never anything about the person. Never share a name between `error()` and `info()`
 - The `severity:` parameter on `error()` is deprecated but still compiles: `.error`, `.warning` and `.fatal` are sent as `error`, `.info` and `.debug` as `info`
 - The endpoint defaults to `https://api.tracklesstelemetry.com` — do NOT require the user to provide it
-- Store the API key in xcconfig or Info.plist, not hardcoded in committed source
-- Event names and fields (`detail`, `step`, `code`) are auto-normalized: lowercased, spaces/special chars replaced with `_`, trimmed, truncated to 100 chars. Developers can pass natural strings like `"Sign Up Button"` (becomes `"sign_up_button"`). Use the optional `detail` parameter on `feature()` and `view()` to distinguish variants — dashboard auto-groups features with detail values into donut charts
+- Never put the API key in source: xcconfig → Info.plist → `Bundle.main`, configured with `enabled: !apiKey.isEmpty`. With no key yet, leave the xcconfig value empty; never commit a value shaped like a real key, placeholder or not
+- Event names and fields (`detail`, `step`, `code`) are auto-normalized: lowercased, spaces/special chars replaced with `_`, trimmed, truncated to 100 chars. Developers can pass natural strings like `"Sign Up Button"` (becomes `"sign_up_button"`). Use the optional `detail` parameter on `feature()`, `view()` and `info()` to distinguish variants — dashboard auto-groups features with detail values into donut charts
+- For a time of day, a bucket of a number, how an operation ended, a setting's state, an HTTP status, a `URLError`, a permission's state (`TracklessDetail.permission(.granted)`, mapped from the framework's status by the app; the SDK imports no permission framework) or how the app was opened from outside (`Trackless.feature("opened_from", detail: TracklessDetail.source(.widget))` from each handler, never the URL), pass a `TracklessDetail` helper as the detail or code instead of inventing a format: `Trackless.feature("brew_started", detail: TracklessDetail.partOfDay())`, `Trackless.error("feed_load_failed", code: TracklessDetail.httpStatus(404))`. A helper returns `nil` for input it cannot write, and the event is sent with no detail. Prefer `partOfDay()` to `hourOfDay()` for low-volume features or many features: the budget is one pool of 500 distinct name-and-value combinations per app, per day, per environment, shared by every event type, and twenty features by hour use 480 of it. `range` is for a quantity in an action, such as the items in this checkout, the minutes set or a file's size, never an attribute of the person (age, income, weight) and never a count of the person's accumulated items or history; a fixed choice from a list (1, 3, 7 days) is a variant (`3_days`)
 - Performance duration is in **seconds**, not milliseconds
 - For launch time and main-thread hangs, use `configure(..., measureLaunch: true, detectHangs: true)` instead of hand-rolled metrics. A launch longer than 60 seconds is dropped, so a background launch opened later sends none; one opened within 60 seconds still counts. Both are off by default; turning either on means the app must declare **Diagnostics → Performance Data** on its App Store privacy label — tell the developer
 - To count uncaught exceptions, use `configure(..., captureUncaught: true)`: each uncaught `NSException` is sent as `error("trackless.uncaught", code: <exception name>)`, with no reason or call stack, chained to any crash reporter already installed. Most Swift crashes (force-unwrap, `fatalError`, index out of range) are signals and are not counted, so never call the count a crash rate. Off by default; turning it on means the app must declare **Diagnostics → Crash Data** on its App Store privacy label — tell the developer. With it off, the SDK captures no crashes
@@ -40,8 +43,9 @@ This package is `TracklessTelemetry`, a privacy-first iOS/macOS analytics SDK. O
 - The package ships `Sources/TracklessTelemetry/PrivacyInfo.xcprivacy` — do NOT add a duplicate declaration for the SDK to the host app's privacy manifest
 - No IDFA/IDFV — no App Tracking Transparency prompt needed
 - Sessions are managed automatically via app lifecycle notifications
-- To change the API key at runtime (a user switching organization), call `configure()` again with the new key: the current session ends and its buffered events are sent under the previous key. A repeat call with identical settings is a no-op
-- Use `.trackView("name")` view modifier pattern for SwiftUI view tracking
+- To change the API key at runtime (a user switching organization), call `configure()` again with the new key: the current session ends and its buffered events are sent under the previous key. A repeat call with identical settings replaces `onError` and `onSessionStart` and otherwise does nothing
+- Use the `.trackView("name", detail:)` view modifier (GUIDE.md §3) for SwiftUI view tracking: a view counts each time the screen is shown by navigation, a return with Back included, never for a rotation, a re-render or a sheet closing over it, and the screen on top counts once in a session that starts on a return from the background
+- Use distinct names across event types; `error()` and `info()` must never share a name
 
 ## macOS (native AppKit)
 

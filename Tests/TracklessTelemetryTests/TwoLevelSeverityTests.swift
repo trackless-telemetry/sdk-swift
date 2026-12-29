@@ -28,6 +28,14 @@ struct StoredSeverityMappingTests {
         #expect(Trackless.storedSeverity(Self.sent("fatal")) == .error)
     }
 
+    @Test("The debug log labels an info value detail= and an error value code=")
+    func debugLogValueLabel() {
+        #expect(Trackless.debugValueLabel(.info) == "detail")
+        #expect(Trackless.debugValueLabel(.error) == "code")
+        #expect(Trackless.debugValueLabel(Trackless.storedSeverity(Self.sent("debug"))) == "detail")
+        #expect(Trackless.debugValueLabel(Trackless.storedSeverity(Self.sent("fatal"))) == "code")
+    }
+
     @Test("The five raw values still parse — the validator accepts all of them")
     func allFiveStillParse() {
         for raw in ["debug", "info", "warning", "error", "fatal"] {

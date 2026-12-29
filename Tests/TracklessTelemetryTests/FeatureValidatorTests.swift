@@ -102,6 +102,41 @@ private let normalizationParityTable: [(input: String, stored: String?)] = [
     ("555\u{000B}123\u{000B}4567", "redacted"),
     ("555\u{0085}123\u{0085}4567", "555_123_4567"),
     ("555\u{200B}123\u{200B}4567", "555_123_4567"),
+    // Detail formats are stored unchanged (docs/requirements/sdks.md §8.4).
+    ("hour.00", "hour.00"),
+    ("hour.23", "hour.23"),
+    ("part.morning", "part.morning"),
+    ("range.0", "range.0"),
+    ("range.2to5", "range.2to5"),
+    ("range.under0", "range.under0"),
+    ("range.100000to999999", "range.100000to999999"),
+    ("range.999999999plus", "range.999999999plus"),
+    ("outcome.failed", "outcome.failed"),
+    ("flag.on", "flag.on"),
+    ("http.404", "http.404"),
+    ("urlerror.-1009", "urlerror.-1009"),
+    ("perm.granted", "perm.granted"),
+    ("perm.limited", "perm.limited"),
+    ("perm.provisional", "perm.provisional"),
+    ("perm.denied", "perm.denied"),
+    ("perm.undetermined", "perm.undetermined"),
+    ("source.widget", "source.widget"),
+    ("source.notification", "source.notification"),
+    ("source.deep_link", "source.deep_link"),
+    ("source.shortcut", "source.shortcut"),
+    ("source.spotlight", "source.spotlight"),
+    ("source.app_clip", "source.app_clip"),
+    ("source.other", "source.other"),
+    // A dash between two bounds is a phone number, and nine digits alone are an SSN,
+    // so `range` writes `to` and keeps one-number buckets to eight digits.
+    ("range.10000-49999", "range._redacted"),
+    ("range.123456789", "range._redacted"),
+    // A nine-digit code stands alone after the `-`, so `urlerror` codes stop at eight digits.
+    ("urlerror.-123456789", "urlerror.-_redacted"),
+    // Nine digits that do not stand alone pass, and so does an eight-digit code.
+    ("range.under999999999", "range.under999999999"),
+    ("range.100000000to500000000", "range.100000000to500000000"),
+    ("urlerror.-99999999", "urlerror.-99999999"),
 ]
 
 @Suite("FeatureValidator Tests")
